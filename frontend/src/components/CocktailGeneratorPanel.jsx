@@ -12,8 +12,11 @@ import {
   Star,
   Clock,
   Shuffle,
+  Beer,
+  Check,
 } from "lucide-react";
 import { cn } from "../lib/utils";
+import { authFetch } from "../lib/auth.js";
 
 // ── Glass types ─────────────────────────────────────────────────────────────
 const GLASS_TYPES = [
@@ -294,6 +297,9 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
   const [alcoholicOptions, setAlcoholicOptions] = useState(["Alcoholic", "Non alcoholic"]);
   const [validIngredients, setValidIngredients] = useState([]);
   const [ingredientError, setIngredientError] = useState(null);
+  const [barIngredients, setBarIngredients] = useState([]); // user's saved bar
+  const [selectedBarIds, setSelectedBarIds] = useState(new Set());
+  const [barLoading, setBarLoading] = useState(false);
   const isLoading = submitting || !!externalLoading;
 
   useEffect(() => {
@@ -309,7 +315,32 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
       .catch(() => {});
   }, []);
 
+  // Load bar ingredients when entering mybar mode
+  useEffect(() => {
+    if (mode !== "mybar") return;
+    setBarLoading(true);
+    authFetch("/auth/me")
+      .then(r => r.ok ? r.json() : null)
+      .then(user => {
+        if (!user?.id) return [];
+        return authFetch(`/user-ingredients/${user.id}`).then(r => r.ok ? r.json() : []);
+      })
+      .then(list => setBarIngredients(Array.isArray(list) ? list : []))
+      .catch(() => setBarIngredients([]))
+      .finally(() => setBarLoading(false));
+  }, [mode]);
+
   const isSearch = mode === "search"; // eslint-disable-line
+  const isMyBar = mode === "mybar";
+
+  const toggleBarIngredient = (ingredientId) => {
+    setSelectedBarIds(prev => {
+      const next = new Set(prev);
+      if (next.has(ingredientId)) next.delete(ingredientId);
+      else next.add(ingredientId);
+      return next;
+    });
+  };
 
   const addIngredient = () => {
     const trimmed = ingredientInput.trim();
@@ -345,6 +376,11 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
 
   const handleGenerate = async () => {
     setSubmitting(true);
+    // Bar ingredients selected → treat like an ingredient search
+    const barNames = barIngredients
+      .filter(b => selectedBarIds.has(b.ingredientId))
+      .map(b => b.ingredientName);
+
     const payload =
       mode === "search"
         ? {
@@ -356,9 +392,18 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
             category: selectedCategory || undefined,
             budget: budget[0],
           }
-        : mode === "random"
-          ? { mode: "random", count: randomCount, budget: budget[0] }
-          : { mode, budget: budget[0] }; // popular / latest
+        : mode === "mybar"
+          ? {
+              mode: "search",
+              ingredients: barNames.length ? barNames : undefined,
+              glass: selectedGlass || undefined,
+              alcoholic: alcoholic || undefined,
+              category: selectedCategory || undefined,
+              budget: budget[0],
+            }
+          : mode === "random"
+            ? { mode: "random", count: randomCount, budget: budget[0] }
+            : { mode, budget: budget[0] }; // popular / latest
 
     try {
       if (typeof onGenerate === "function") {
@@ -387,6 +432,7 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
         <div className="flex items-center gap-1.5 mb-3 self-center">
           {[
             { key: "search", label: "Search", icon: Wine, activeClass: "bg-green-500/15 text-green-400 hover:bg-green-500/25" },
+            { key: "mybar", label: "My Bar", icon: Beer, activeClass: "bg-rose-500/15 text-rose-400 hover:bg-rose-500/25" },
             { key: "popular", label: "Popular", icon: Star, activeClass: "bg-yellow-500/15 text-yellow-400 hover:bg-yellow-500/25" },
             { key: "latest", label: "Latest", icon: Clock, activeClass: "bg-cyan-500/15 text-cyan-400 hover:bg-cyan-500/25" },
             { key: "random", label: "Random", icon: Shuffle, activeClass: "bg-purple-500/15 text-purple-400 hover:bg-purple-500/25" },
@@ -410,7 +456,66 @@ export default function CocktailGeneratorPanel({ onGenerate, loading: externalLo
         {/* ── Chat-style container ─────────────────────────────────── */}
         <div className="rounded-2xl border border-white/10 bg-zinc-900/80 backdrop-blur shadow-2xl">
 
-          {isSearch ? (
+          {isMyBar ? (
+            <div className="p-4">
+              <div className="flex items-center justify-between mb-3">
+                <div className="text-sm text-zinc-300 font-medium">Pick from your bar</div>
+                <div className="text-xs text-zinc-500">{selectedBarIds.size} selected</div>
+              </div>
+
+              {barLoading ? (
+                <div className="text-center py-8 text-sm text-zinc-500">Loading your bar...</div>
+              ) : barIngredients.length === 0 ? (
+                <div className="text-center py-8 text-sm text-zinc-500">
+                  Your bar is empty. Add ingredients on the dashboard first.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-64 overflow-y-auto pr-1">
+                  {barIngredients.map((b) => {
+                    const selected = selectedBarIds.has(b.ingredientId);
+                    return (
+                      <button
+                        key={b.id}
+                        onClick={() => toggleBarIngredient(b.ingredientId)}
+                        className={cn(
+                          "flex items-center gap-2 p-2 rounded-lg border text-left text-xs transition-all",
+                          selected
+                            ? "border-rose-500/50 bg-rose-500/10 text-rose-300"
+                            : "border-white/10 bg-zinc-800/40 text-zinc-300 hover:bg-zinc-700"
+                        )}
+                      >
+                        <img
+                          src={`https://www.thecocktaildb.com/images/ingredients/${encodeURIComponent(b.ingredientName)}-Small.png`}
+                          alt=""
+                          className="h-8 w-8 object-contain shrink-0"
+                          onError={(e) => { e.currentTarget.style.display = "none"; }}
+                        />
+                        <span className="flex-1 truncate">{b.ingredientName}</span>
+                        {selected && <Check className="h-3.5 w-3.5 text-rose-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between mt-4 pt-3 border-t border-white/5">
+                <div className="text-xs text-zinc-500">
+                  {selectedBarIds.size === 0 ? "Select ingredients to search with" : `Searching cocktails with all ${selectedBarIds.size} ingredient${selectedBarIds.size > 1 ? "s" : ""}`}
+                </div>
+                <button
+                  onClick={handleGenerate}
+                  disabled={isLoading || selectedBarIds.size === 0}
+                  className="rounded-full hover:bg-rose-500/20 disabled:opacity-30 p-2 transition-colors shrink-0 text-zinc-400 hover:text-rose-400"
+                >
+                  {isLoading ? (
+                    <div className="h-4 w-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : isSearch ? (
             <>
               {/* ── Ingredients (if any) ──────────────────────────────── */}
               {ingredients.length > 0 && (

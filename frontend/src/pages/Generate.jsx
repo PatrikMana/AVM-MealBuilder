@@ -1,17 +1,19 @@
 import { useState, useRef, useEffect } from "react";
-import { useOutletContext } from "react-router-dom";
+import { useOutletContext, useLocation } from "react-router-dom";
 import CocktailGeneratorPanel from "../components/CocktailGeneratorPanel.jsx";
 import CocktailResults from "../components/CocktailResults.jsx";
 import { authFetch } from "../lib/auth.js";
 
 export default function Generate() {
   const { menuOpen, panelWidth } = useOutletContext() || { menuOpen: false, panelWidth: 0 };
+  const location = useLocation();
   const [results, setResults] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [paywall, setPaywall] = useState(null);
   const [glassMap, setGlassMap] = useState({});       // name → id
   const [categoryMap, setCategoryMap] = useState({}); // name → id
+  const [userId, setUserId] = useState(null);
   const resultsRef = useRef(null);
 
   useEffect(() => {
@@ -28,7 +30,55 @@ export default function Generate() {
       .then(r => r.ok ? r.json() : [])
       .then(list => setCategoryMap(buildMap(list)))
       .catch(() => {});
+    authFetch("/auth/me")
+      .then(r => r.ok ? r.json() : null)
+      .then(u => { if (u?.id) setUserId(u.id); })
+      .catch(() => {});
   }, []);
+
+  // If navigated here with a rerun filter (from Dashboard history), execute it
+  const rerun = location.state?.rerun;
+  useEffect(() => {
+    if (rerun) {
+      handleGenerate(rerun);
+      // Clear state so refresh / back doesn't re-trigger
+      window.history.replaceState({}, "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rerun]);
+
+  const saveSearchToHistory = async (filters) => {
+    if (!userId) return;
+
+    const hasAny =
+      filters.name?.trim() ||
+      filters.ingredients?.length ||
+      filters.glass ||
+      filters.category ||
+      filters.alcoholic;
+    if (!hasAny) return;
+
+    const searchedTerm =
+      filters.name?.trim() ||
+      (filters.ingredients?.length ? filters.ingredients.join(", ") : null);
+
+    try {
+      await authFetch("/search-history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userId,
+          searchedTerm,
+          type: filters.alcoholic || null,
+          glass: filters.glass || null,
+          category: filters.category || null,
+          price: Number.isFinite(filters.budget) ? Math.round(filters.budget) : null,
+        }),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
 
   const handleGenerate = async (filters) => {
     setLoading(true);
@@ -43,6 +93,11 @@ export default function Generate() {
         setPaywall(filters.mode);
         setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
         return;
+      }
+
+      // Persist this search (only for filter-based "search" mode)
+      if (filters.mode === "search") {
+        saveSearchToHistory(filters);
       }
 
       if (filters.mode === "random") {

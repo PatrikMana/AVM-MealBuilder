@@ -1,60 +1,104 @@
 // src/pages/Dashboard.jsx
-import { useState, useEffect } from "react";
-import { Link, useOutletContext } from "react-router-dom";
-import { Plus, Sparkles, Calendar } from "lucide-react";
-import { fuzzyMatch, ingredientImgUrl } from "../lib/ingredientMatch.js";
+import { useState, useEffect, useRef } from "react";
+import { Link, useOutletContext, useNavigate } from "react-router-dom";
+import { Sparkles, Calendar, Wine } from "lucide-react";
+import { authFetch } from "../lib/auth.js";
 
 const Dashboard = () => {
   const { menuOpen, panelWidth } = useOutletContext() || { menuOpen: false, panelWidth: 0 };
+  const navigate = useNavigate();
 
+  const [userId, setUserId] = useState(null);
   const [inventory, setInventory] = useState([]);
-  const [newItem, setNewItem] = useState("");
-  const [newQuantity, setNewQuantity] = useState("");
-  const [validIngredients, setValidIngredients] = useState([]);
+  const [query, setQuery] = useState("");
+  const [suggestions, setSuggestions] = useState([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
   const [error, setError] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
 
+  const searchDebounce = useRef(null);
+
+  // Initial load: user, history, inventory
   useEffect(() => {
-    fetch("/api/cocktails/all-ingredients")
-      .then(r => r.ok ? r.json() : [])
-      .then(list => setValidIngredients(list.map(i => i.name).filter(Boolean)))
-      .catch(() => {});
+    authFetch("/auth/me")
+      .then(r => r.ok ? r.json() : null)
+      .then(async user => {
+        if (!user?.id) { setHistoryLoading(false); return; }
+        setUserId(user.id);
+
+        const [historyRes, invRes] = await Promise.all([
+          authFetch(`/search-history/${user.id}`).then(r => r.ok ? r.json() : []),
+          authFetch(`/user-ingredients/${user.id}`).then(r => r.ok ? r.json() : []),
+        ]);
+        setHistory(Array.isArray(historyRes) ? historyRes : []);
+        setInventory(Array.isArray(invRes) ? invRes : []);
+      })
+      .finally(() => setHistoryLoading(false));
   }, []);
 
-  const previousGenerations = [
-    { id: 1, date: "2025-11-09", title: "Weekend Party Shots", budget: "$15", details: "12 shots" },
-    { id: 2, date: "2025-11-08", title: "Margarita Night",     budget: "$20", details: "4 cocktails" },
-    { id: 3, date: "2025-11-07", title: "Budget Mixes",        budget: "$10", details: "6 drinks" },
-  ];
+  // Debounced real-time ingredient search
+  useEffect(() => {
+    clearTimeout(searchDebounce.current);
+    const q = query.trim();
+    if (!q) { setSuggestions([]); return; }
+    searchDebounce.current = setTimeout(() => {
+      authFetch(`/user-ingredients/search?query=${encodeURIComponent(q)}`)
+        .then(r => r.ok ? r.json() : [])
+        .then(list => setSuggestions(Array.isArray(list) ? list : []))
+        .catch(() => setSuggestions([]));
+    }, 200);
+    return () => clearTimeout(searchDebounce.current);
+  }, [query]);
 
-  const handleAddItem = () => {
-    const trimmed = newItem.trim();
-    if (!trimmed || !newQuantity.trim()) return;
-    setError(null);
-
-    const match = validIngredients.length ? fuzzyMatch(trimmed, validIngredients) : trimmed;
-    if (!match) {
-      setError(`"${trimmed}" doesn't exist`);
-      setTimeout(() => setError(null), 3000);
-      return;
-    }
-    if (inventory.some(i => i.name === match)) {
-      setError(`${match} is already in your bar`);
-      setTimeout(() => setError(null), 3000);
-      return;
-    }
-
-    setInventory(prev => [...prev, {
-      id: Date.now(),
-      name: match,
-      quantity: newQuantity.trim(),
-      addedDate: new Date().toISOString().split("T")[0],
-    }]);
-    setNewItem("");
-    setNewQuantity("");
+  const rerunSearch = (h) => {
+    navigate("/generate", { state: { rerun: {
+      mode: "search",
+      name: h.searchedTerm || undefined,
+      alcoholic: h.type || undefined,
+      glass: h.glass || undefined,
+      category: h.category || undefined,
+      budget: h.price ?? undefined,
+    }}});
   };
 
-  const handleRemoveItem = (id) => {
-    setInventory(inventory.filter(item => item.id !== id));
+  const addIngredient = async (ing) => {
+    if (!userId) return;
+    setError(null);
+
+    if (inventory.some(i => i.ingredientId === ing.id)) {
+      setError(`${ing.name} is already in your bar`);
+      setTimeout(() => setError(null), 3000);
+      return;
+    }
+
+    try {
+      const res = await authFetch("/user-ingredients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId, ingredientId: ing.id }),
+      });
+      if (!res.ok) throw new Error();
+      const saved = await res.json();
+      setInventory(prev => [...prev, saved]);
+      setQuery("");
+      setSuggestions([]);
+      setShowSuggestions(false);
+    } catch {
+      setError("Failed to add ingredient");
+      setTimeout(() => setError(null), 3000);
+    }
+  };
+
+  const removeIngredient = async (record) => {
+    try {
+      const res = await authFetch(`/user-ingredients/${record.id}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 204) throw new Error();
+      setInventory(prev => prev.filter(i => i.id !== record.id));
+    } catch {
+      setError("Failed to remove ingredient");
+      setTimeout(() => setError(null), 3000);
+    }
   };
 
   return (
@@ -104,23 +148,49 @@ const Dashboard = () => {
               </div>
 
               <div className="space-y-4">
-                {previousGenerations.map((gen) => (
-                  <div key={gen.id} className="rounded-2xl border border-white/10 bg-zinc-900/80 p-6 backdrop-blur hover:border-emerald-500/50 transition-colors cursor-pointer">
-                    <div className="flex items-start justify-between">
-                      <div>
-                        <h3 className="text-lg font-semibold text-white">{gen.title}</h3>
-                        <p className="flex items-center gap-2 text-sm text-zinc-400 mt-1">
-                          <Calendar className="h-3 w-3" />
-                          {gen.date}
-                        </p>
+                {historyLoading && (
+                  <div className="text-center py-8 text-sm text-zinc-500">Loading history...</div>
+                )}
+                {!historyLoading && history.length === 0 && (
+                  <div className="rounded-2xl border border-white/10 bg-zinc-900/40 p-6 text-center text-sm text-zinc-500">
+                    No searches yet. <Link to="/generate" className="text-emerald-400 hover:text-emerald-300">Try generating one</Link>.
+                  </div>
+                )}
+                {history.map((h) => (
+                  <div key={h.id} className="rounded-2xl border border-white/10 bg-zinc-900/80 p-6 backdrop-blur hover:border-emerald-500/50 transition-colors">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1">
+                        <h3 className="text-lg font-semibold text-white truncate">
+                          {h.searchedTerm || "Filter search"}
+                        </h3>
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                          {h.type && (
+                            <span className="text-[11px] text-zinc-300 bg-zinc-800 rounded-md px-2 py-0.5">{h.type}</span>
+                          )}
+                          {h.glass && (
+                            <span className="flex items-center gap-1 text-[11px] text-zinc-300 bg-zinc-800 rounded-md px-2 py-0.5">
+                              <Wine className="h-3 w-3 text-zinc-500" />
+                              {h.glass}
+                            </span>
+                          )}
+                          {h.category && (
+                            <span className="text-[11px] text-zinc-300 bg-zinc-800 rounded-md px-2 py-0.5">{h.category}</span>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-right text-sm">
-                        <div className="text-zinc-400">
-                          Budget: <span className="text-white font-medium">{gen.budget}</span>
-                        </div>
-                        <div className="text-zinc-400">
-                          Yield: <span className="text-white font-medium">{gen.details}</span>
-                        </div>
+                      <div className="flex flex-col items-end gap-2 shrink-0">
+                        {h.price != null && (
+                          <div className="text-xs text-zinc-400">
+                            Budget: <span className="text-white font-medium">{h.price} CZK</span>
+                          </div>
+                        )}
+                        <button
+                          onClick={() => rerunSearch(h)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          Run again
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -138,56 +208,70 @@ const Dashboard = () => {
               <p className="text-sm text-zinc-400">What you have at home</p>
             </div>
 
-            {/* Add Item Form */}
-            <div className="rounded-2xl border border-white/10 bg-zinc-900/80 p-4 backdrop-blur space-y-3">
+            {/* Search with autocomplete */}
+            <div className="rounded-2xl border border-white/10 bg-zinc-900/80 p-4 backdrop-blur space-y-2 relative z-50">
               <input
-                placeholder="Ingredient name (e.g. Vodka, Lime)"
-                value={newItem}
-                onChange={(e) => setNewItem(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleAddItem()}
+                placeholder="Search ingredients"
+                value={query}
+                onChange={(e) => { setQuery(e.target.value); setShowSuggestions(true); }}
+                onFocus={() => setShowSuggestions(true)}
+                onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
                 className="w-full rounded-xl border border-white/10 bg-zinc-800/60 px-4 py-2.5 text-white placeholder:text-zinc-500 focus:ring-2 focus:ring-emerald-500 focus:border-transparent"
               />
-              <input
-                placeholder="Quantity (e.g. 1L, 50ml, 3pcs)"
-                value={newQuantity}
-                onChange={(e) => setNewQuantity(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleAddItem()}
-                className="w-full rounded-xl border border-white/10 bg-zinc-800/60 px-4 py-2.5 text-white placeholder:text-zinc-500 focus:ring-2 focus:ring-emerald-500 focus:border-transparent"
-              />
-              <button
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-emerald-900/30 transition hover:bg-emerald-500"
-                onClick={handleAddItem}
-              >
-                <Plus className="h-4 w-4" />
-                Add
-              </button>
-              {error && <div className="text-xs text-red-400">{error}</div>}
+
+              {showSuggestions && suggestions.length > 0 && (
+                <div className="absolute left-4 right-4 top-full mt-1 z-50 max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-zinc-900 shadow-2xl">
+                  {suggestions.map((s) => {
+                    const alreadyAdded = inventory.some(i => i.ingredientId === s.id);
+                    return (
+                      <button
+                        key={s.id}
+                        disabled={alreadyAdded}
+                        onMouseDown={() => !alreadyAdded && addIngredient(s)}
+                        className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <img
+                          src={s.imageSmall}
+                          alt=""
+                          className="h-8 w-8 object-contain shrink-0"
+                          onError={(e) => { e.currentTarget.style.display = "none"; }}
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-sm text-white truncate">{s.name}</div>
+                          {s.type && <div className="text-[10px] text-zinc-500 truncate">{s.type}</div>}
+                        </div>
+                        {alreadyAdded && <span className="text-[10px] text-emerald-400 shrink-0">Added</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {error && <div className="text-xs text-red-400 mt-1">{error}</div>}
             </div>
 
             {/* Inventory List */}
-            <div className="space-y-2 max-h-[calc(100vh-400px)] overflow-y-auto">
+            <div className="space-y-2 max-h-[calc(100vh-300px)] overflow-y-auto">
               {inventory.length === 0 && (
                 <div className="text-center py-8 text-sm text-zinc-500">
-                  Your bar is empty. Add an ingredient above.
+                  Your bar is empty. Search above to add ingredients.
                 </div>
               )}
               {inventory.map((item) => (
-                <div key={item.id} className="rounded-xl border border-white/10 bg-zinc-900/80 p-4 backdrop-blur">
-                  <div className="flex items-start gap-3">
+                <div key={item.id} className="rounded-xl border border-white/10 bg-zinc-900/80 p-3 backdrop-blur">
+                  <div className="flex items-center gap-3">
                     <img
-                      src={ingredientImgUrl(item.name, "small")}
-                      alt={item.name}
+                      src={`https://www.thecocktaildb.com/images/ingredients/${encodeURIComponent(item.ingredientName)}-Small.png`}
+                      alt={item.ingredientName}
                       className="h-10 w-10 object-contain shrink-0"
                       onError={(e) => { e.currentTarget.style.display = "none"; }}
                     />
                     <div className="flex-1 min-w-0">
-                      <p className="font-medium text-white truncate">{item.name}</p>
-                      <p className="text-sm text-zinc-400">{item.quantity}</p>
-                      <p className="text-xs text-zinc-500 mt-1">Added: {item.addedDate}</p>
+                      <p className="font-medium text-white truncate">{item.ingredientName}</p>
                     </div>
                     <button
                       className="text-zinc-400 hover:text-red-500 transition-colors p-1"
-                      onClick={() => handleRemoveItem(item.id)}
+                      onClick={() => removeIngredient(item)}
                       aria-label="Remove item"
                     >
                       <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
